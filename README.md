@@ -1,17 +1,18 @@
-# OpenWrt LuCI HTTP MCP Demo
+# OpenWrt LuCI HTTP MCP
 
-一个只读 MCP Demo，通过 LuCI 的 `POST /ubus/` JSON-RPC 接口读取 OpenWrt 状态，不使用 SSH。
+标准 OpenWrt LuCI Web 界面的只读 MCP 表达，通过 LuCI 原生 `POST /ubus/` JSON-RPC 接口读取状态和运行其诊断页中的固定命令，不使用 SSH，也不在路由器上安装代理。
 
-当前版本：`0.2.0`。第一阶段只读扩展已在 OpenWrt 25.12 系列的标准 LuCI/rpcd 环境上核验。
+当前版本：`0.3.0`。以 OpenWrt 25.12.3 / LuCI openwrt-25.12 为 ground truth；可选方法不存在时返回明确的 `supported: false`，不会把权限或认证错误误报为不支持。
 
 ## 安全范围
 
 - 使用现有 LuCI `root` 登录，不创建新账户。
 - 密码只从环境变量读取，不写入源码或日志。
 - 不注册任意 ubus 调用、任意 shell、重启、固件升级或 UCI 写入工具。
-- 邻居表和内核日志只允许执行代码中写死的只读命令，调用者不能提供命令或参数。
-- 返回给模型前，会按字段名隐藏常见密码、令牌和私钥字段。
-- 单次 LuCI 响应限制为 2 MiB，单个 MCP 结果限制为 256 KiB。
+- `ip`、`nft`、`dmesg`、软件目录和网络诊断只执行代码中写死的程序与参数结构；不经过 shell。
+- 网络诊断只允许经过校验的目标，Ping 次数、Traceroute 超时和跳数均不可由调用者改变。
+- 返回给模型前隐藏密码、PSK、community、令牌、会话标识和私钥字段。
+- 单次 LuCI 响应限制为 2 MiB，单个 MCP 结果限制为 256 KiB；超限返回有效 JSON 错误而非截断内容。
 
 这只是 Demo。root 密码通过普通 HTTP 发送时没有传输加密，只应在可信 LAN 中临时测试。长期使用应开启 LuCI HTTPS，并改为受限 rpcd 账户。
 
@@ -52,12 +53,16 @@ stdio 是 MCP 协议通道；程序日志只写入 stderr。通常由 MCP 客户
 ## 工具
 
 - `router_capabilities`
+- `router_luci_pages`
 - `router_system_info`
 - `router_interfaces`
+- `router_interface_details`
 - `router_network_device`
+- `router_port_status`
 - `router_dhcp_leases`
 - `router_known_hosts`
 - `router_wifi_overview`
+- `router_wifi_details`
 - `router_wifi_clients`
 - `router_services`
 - `router_processes`
@@ -65,25 +70,46 @@ stdio 是 MCP 协议通道；程序日志只写入 stderr。通常由 MCP 客户
 - `router_routes`
 - `router_neighbors`
 - `router_firewall_status`
+- `router_nftables_rules`
 - `router_wifi_scan`
 - `router_logs`
 - `router_connections`
 - `router_storage`
 - `router_packages`
+- `router_package_catalog`
 - `router_time_status`
 - `router_network_diagnostics`
+- `router_run_diagnostic`
 - `router_security_audit`
 - `router_client_summary`
 
-第一阶段新增工具覆盖：完整 IPv4/IPv6 路由与策略规则、ARP/NDP 邻居、UCI 防火墙摘要和 nftables 运行时统计、周边 Wi-Fi 扫描、系统/内核日志、conntrack、存储、软件包、时间服务、被动网络诊断、安全审计和合并客户端清单。
+每个工具同时返回兼容的文本 JSON 和 MCP `structuredContent`。大型规则和软件目录使用 `offset`、`limit` 分页。
 
-`router_network_diagnostics` 只分析路由器现有状态，不会主动向公网发送 ping 或 DNS 探测。`router_packages` 使用 OpenWrt 25.12 的 `rpc-sys.packagelist`，返回安装/world 集合而不是完整软件源目录。
+`router_network_diagnostics` 只分析现有状态。`router_run_diagnostic` 对应 LuCI Network → Diagnostics 页面，会产生 Ping、Traceroute 或 DNS 流量，但不修改配置。`router_package_catalog` 只调用 LuCI package manager 的 `list-installed` 和 `list-available`，不更新软件源。
+
+## LuCI 页面覆盖
+
+| LuCI 页面 | MCP 工具 | 状态 |
+| --- | --- | --- |
+| Status → Overview | `router_system_info`, `router_interfaces`, `router_port_status`, `router_dhcp_leases`, `router_wifi_details` | supported |
+| Status → Realtime Graphs | `router_realtime_stats` | supported |
+| Status → Routes | `router_routes`, `router_neighbors` | supported |
+| Status → System Log | `router_logs` | supported |
+| Status → Processes | `router_processes` | supported |
+| Status → Firewall | `router_firewall_status`, `router_nftables_rules` | supported |
+| Network → Interfaces | `router_interfaces`, `router_interface_details` | supported |
+| Network → Wireless | `router_wifi_overview`, `router_wifi_details`, `router_wifi_clients`, `router_wifi_scan` | supported |
+| Network → Diagnostics | `router_network_diagnostics`, `router_run_diagnostic` | supported |
+| System → Software | `router_packages`, `router_package_catalog` | supported |
+| System → Mount Points | `router_storage` | supported |
+
+同一矩阵可由 `router_luci_pages` 读取。WireGuard、SQM、UPnP 等可选 LuCI 应用不在 v0.3.0 范围内。
 
 没有提供以下能力：
 
 ```text
 uci.set / uci.delete / uci.apply
-file.exec / file.write / file.remove
+任意 file.exec / file.write / file.remove
 system.reboot
 luci.setPassword
 hostapd.*.del_client
@@ -91,7 +117,7 @@ hostapd.*.del_client
 
 ## 测试
 
-测试使用本机模拟 `/ubus/` 服务，不连接或修改真实路由器：
+19 项测试使用本机模拟 `/ubus/` 服务，不连接或修改真实路由器：
 
 ```powershell
 npm test
@@ -130,4 +156,4 @@ finally {
 - 软件包管理器
 - 网络诊断
 
-实现方法与 OpenWrt 25.12 使用的 LuCI/rpcd 接口保持一致；若将来更换固件或裁剪 LuCI 软件包，可先调用 `router_capabilities` 重新核对实际 ubus 方法。
+实现方法与 OpenWrt 25.12 使用的 LuCI/rpcd 接口保持一致；若将来更换固件或裁剪 LuCI 软件包，可调用 `router_capabilities` 和 `router_luci_pages` 核对实际支持情况。

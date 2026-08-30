@@ -1,9 +1,9 @@
 {
-  "name": "openwrt-luci-mcp-demo",
-  "version": "0.2.0",
+  "name": "openwrt-luci-mcp",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Read-only MCP demo for OpenWrt LuCI HTTP /ubus/",
+  "description": "Read-only MCP representation of the OpenWrt LuCI web interface over HTTP /ubus/",
   "main": "src/index.mjs",
   "scripts": {
     "start": "node src/index.mjs",
