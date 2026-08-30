@@ -53,7 +53,36 @@ test("logs in once and calls a read-only ubus method", async (t) => {
 
 test("redacts likely secrets before returning data to the model", () => {
   assert.deepEqual(
-    sanitizeForModel({ password: "p", nested: { token: "t", public_key: "safe" } }),
-    { password: "[REDACTED]", nested: { token: "[REDACTED]", public_key: "safe" } },
+    sanitizeForModel({ password: "p", psk: "wifi", community: "snmp", note: `session ${"b".repeat(32)}`, nested: { token: "t", public_key: "safe" } }),
+    { password: "[REDACTED]", psk: "[REDACTED]", community: "[REDACTED]", note: "session [REDACTED_SESSION]", nested: { token: "[REDACTED]", public_key: "safe" } },
   );
+});
+
+test("optional calls downgrade only unavailable methods", async (t) => {
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    let result;
+    if (body.params?.[1] === "session") {
+      result = [0, { ubus_rpc_session: "c".repeat(32), expires: 300 }];
+    } else {
+      result = [body.params?.[1] === "missing" ? 4 : 6];
+    }
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+  });
+  await new Promise((resolve) => server.listen(0, "localhost", resolve));
+  t.after(() => server.close());
+  const client = new OpenWrtClient({
+    url: `http://localhost:${server.address().port}`,
+    password: "test-only",
+    allowInsecureHttp: true,
+  });
+
+  assert.deepEqual(await client.optionalCall("missing", "status"), {
+    supported: false,
+    reason: "ubus method missing.status is unavailable",
+  });
+  await assert.rejects(() => client.optionalCall("denied", "status"), /status 6/);
 });
