@@ -3,7 +3,13 @@ import * as z from "zod/v4";
 
 import { OpenWrtClient, sanitizeForModel } from "./openwrt-client.mjs";
 import {
+  buildInterfaceDetails,
+  buildPackageCatalog,
+  buildPortStatus,
   buildClientSummary,
+  buildWifiDetails,
+  diagnosticCommand,
+  filterNftables,
   filterPackages,
   iwinfoDevices,
   parseNeighborOutput,
@@ -17,6 +23,7 @@ import {
 
 const READ_ONLY_UBUS_OBJECTS = Object.freeze([
   "system",
+  "network",
   "network.interface",
   "network.device",
   "luci-rpc",
@@ -37,6 +44,20 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
   openWorldHint: false,
 });
 
+export const LUCI_PAGE_COVERAGE = Object.freeze([
+  { page: "Status / Overview", tools: ["router_system_info", "router_interfaces", "router_port_status", "router_dhcp_leases", "router_wifi_details"], interfaces: ["system.*", "luci-rpc.*", "network.*", "iwinfo.*"], status: "supported" },
+  { page: "Status / Realtime Graphs", tools: ["router_realtime_stats"], interfaces: ["luci.getRealtimeStats"], status: "supported" },
+  { page: "Status / Routes", tools: ["router_routes", "router_neighbors"], interfaces: ["file.exec(/sbin/ip)"], status: "supported" },
+  { page: "Status / System Log", tools: ["router_logs"], interfaces: ["log.read", "file.exec(/bin/dmesg)"], status: "supported" },
+  { page: "Status / Processes", tools: ["router_processes"], interfaces: ["luci.getProcessList"], status: "supported" },
+  { page: "Status / Firewall", tools: ["router_firewall_status", "router_nftables_rules"], interfaces: ["uci.get(firewall)", "file.exec(/usr/sbin/nft)"], status: "supported" },
+  { page: "Network / Interfaces", tools: ["router_interfaces", "router_interface_details"], interfaces: ["network.interface.dump", "network.device.status", "luci.getOdhcp6cStats"], status: "supported" },
+  { page: "Network / Wireless", tools: ["router_wifi_overview", "router_wifi_details", "router_wifi_clients", "router_wifi_scan"], interfaces: ["luci-rpc.getWirelessDevices", "iwinfo.*"], status: "supported" },
+  { page: "Network / Diagnostics", tools: ["router_network_diagnostics", "router_run_diagnostic"], interfaces: ["file.exec(ping,traceroute,nslookup)"], status: "supported" },
+  { page: "System / Software", tools: ["router_packages", "router_package_catalog"], interfaces: ["rpc-sys.packagelist", "file.exec(package-manager-call)"], status: "supported" },
+  { page: "System / Mount Points", tools: ["router_storage"], interfaces: ["luci.getMountPoints"], status: "supported" },
+]);
+
 export function clientFromEnvironment(env = process.env) {
   return new OpenWrtClient({
     url: env.OPENWRT_URL,
@@ -49,7 +70,7 @@ export function clientFromEnvironment(env = process.env) {
 
 export function createServer(client = clientFromEnvironment()) {
   const server = new McpServer(
-    { name: "openwrt-luci-readonly", version: "0.2.0" },
+    { name: "openwrt-luci-readonly", version: "0.3.0" },
     {
       instructions:
         "Read-only OpenWrt status and diagnostic tools over LuCI HTTP /ubus/. No arbitrary ubus, shell, reboot, UCI mutation, or credential tools are exposed.",
@@ -60,6 +81,14 @@ export function createServer(client = clientFromEnvironment()) {
     description: "List method signatures for the read-only ubus objects allowed by this MCP server.",
     inputSchema: z.object({}),
   }, async () => client.list(READ_ONLY_UBUS_OBJECTS));
+
+  register(server, "router_luci_pages", {
+    description: "List the standard LuCI pages represented by this MCP server and their implementation status.",
+    inputSchema: z.object({}),
+  }, async () => {
+    const capabilities = await client.list(READ_ONLY_UBUS_OBJECTS);
+    return { target: "OpenWrt LuCI 25.12", pages: coverageForCapabilities(capabilities) };
+  });
 
   register(server, "router_system_info", {
     description: "Get board, firmware, kernel, load, memory, uptime, and LuCI version information.",
@@ -77,6 +106,47 @@ export function createServer(client = clientFromEnvironment()) {
     description: "Get the current status of all logical network interfaces.",
     inputSchema: z.object({}),
   }, async () => client.call("network.interface", "dump"));
+
+  register(server, "router_interface_details", {
+    description: "Get the read-only LuCI interface status view for one logical interface.",
+    inputSchema: z.object({ interface: z.string().regex(DEVICE_NAME).describe("Logical interface name, for example wan or lan") }),
+  }, async ({ interface: interfaceName }) => {
+    const [dump, devices, odhcp] = await Promise.all([
+      client.call("network.interface", "dump"),
+      client.optionalCall("luci-rpc", "getNetworkDevices"),
+      client.optionalCall("luci", "getOdhcp6cStats"),
+    ]);
+    return buildInterfaceDetails(
+      dump,
+      interfaceName,
+      devices.supported ? devices.value : {},
+      odhcp.supported ? odhcp.value : {},
+    );
+  });
+
+  register(server, "router_port_status", {
+    description: "Get the LuCI overview port table with bridge/VLAN, link, counters, zones, and optional PoE state.",
+    inputSchema: z.object({}),
+  }, async () => {
+    const [builtin, board, networkConfig, firewallConfig] = await Promise.all([
+      client.optionalCall("luci", "getBuiltinEthernetPorts"),
+      client.optionalCall("luci-rpc", "getBoardJSON"),
+      client.call("uci", "get", { config: "network" }),
+      client.call("uci", "get", { config: "firewall" }),
+    ]);
+    const boardValue = board.supported ? board.value : {};
+    const parsedBoard = typeof boardValue === "string" ? JSON.parse(boardValue) : boardValue;
+    const portMetadata = builtin.supported ? (builtin.value?.result ?? builtin.value ?? []) : [];
+    const fallbackPorts = portMetadata.length ? portMetadata : ["lan", "wan"].flatMap((role) => {
+      const spec = parsedBoard?.network?.[role];
+      return [].concat(spec?.ports ?? spec?.device ?? []).filter(Boolean).map((device) => ({ role, device }));
+    });
+    const states = Object.fromEntries(await Promise.all(fallbackPorts.map(async ({ device }) => {
+      const result = await client.optionalCall("network.device", "status", { name: device });
+      return [device, result.supported ? result.value : { supported: false, reason: result.reason }];
+    })));
+    return buildPortStatus({ builtinPorts: portMetadata, board: parsedBoard, networkConfig, firewallConfig, deviceStates: states });
+  });
 
   register(server, "router_network_device", {
     description: "Get status and counters for one network device such as eth0 or br-lan.",
@@ -99,6 +169,28 @@ export function createServer(client = clientFromEnvironment()) {
     description: "Get configured wireless radios and networks without returning UCI secrets.",
     inputSchema: z.object({}),
   }, async () => client.call("luci-rpc", "getWirelessDevices"));
+
+  register(server, "router_wifi_details", {
+    description: "Get the LuCI wireless status view including radio details, frequencies, and associated clients.",
+    inputSchema: z.object({
+      device: z.string().regex(DEVICE_NAME).optional().describe("Optional wireless interface, for example phy1-ap0"),
+    }),
+  }, async ({ device }) => {
+    const [overview, discovered] = await Promise.all([
+      client.call("luci-rpc", "getWirelessDevices"),
+      device ? Promise.resolve(null) : client.call("iwinfo", "devices"),
+    ]);
+    const devices = device ? [device] : iwinfoDevices(discovered);
+    const details = await Promise.all(devices.map(async (name) => {
+      const [info, frequencies, associations] = await Promise.all([
+        client.optionalCall("iwinfo", "info", { device: name }),
+        client.optionalCall("iwinfo", "freqlist", { device: name }),
+        client.optionalCall("iwinfo", "assoclist", { device: name }),
+      ]);
+      return { device: name, info, frequencies, associations };
+    }));
+    return buildWifiDetails(overview, details);
+  });
 
   register(server, "router_wifi_clients", {
     description: "List clients associated with one wireless interface, for example phy1-ap0.",
@@ -173,6 +265,20 @@ export function createServer(client = clientFromEnvironment()) {
     return { configured: summarizeFirewall(configured), runtime: summarizeNftables(runtime.stdout) };
   });
 
+  register(server, "router_nftables_rules", {
+    description: "Get a filtered, paginated read-only view of the active nftables rules, sets, maps, and counters.",
+    inputSchema: z.object({
+      family: z.string().max(16).optional(),
+      table: z.string().regex(DEVICE_NAME).optional(),
+      chain: z.string().regex(DEVICE_NAME).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => {
+    const runtime = await client.call("file", "exec", { command: "/usr/sbin/nft", params: ["--terse", "--json", "list", "ruleset"] });
+    return filterNftables(runtime.stdout, filters);
+  });
+
   register(server, "router_wifi_scan", {
     description: "Scan nearby Wi-Fi networks on one interface or every interface reported by iwinfo without changing wireless configuration.",
     inputSchema: z.object({ device: z.string().regex(DEVICE_NAME).optional().describe("Optional wireless interface, for example phy1-ap0") }),
@@ -213,6 +319,26 @@ export function createServer(client = clientFromEnvironment()) {
     inputSchema: z.object({ query: z.string().max(80).optional(), limit: z.number().int().min(1).max(500).default(100) }),
   }, async ({ query, limit }) => filterPackages(await client.call("rpc-sys", "packagelist", { all: false }), query, limit));
 
+  register(server, "router_package_catalog", {
+    description: "Browse the installed and available package catalog shown by LuCI without updating, installing, or removing packages.",
+    inputSchema: z.object({
+      scope: z.enum(["installed", "available", "all"]).default("installed"),
+      query: z.string().max(80).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (input) => {
+    const executable = await findExecutable(client, ["/usr/libexec/package-manager-call"]);
+    if (!executable) return { supported: false, reason: "LuCI package manager helper is unavailable" };
+    const installed = input.scope === "available"
+      ? ""
+      : await client.call("file", "exec", { command: executable, params: ["list-installed"] }, { timeoutMs: 30_000 });
+    const available = input.scope === "installed"
+      ? ""
+      : await client.call("file", "exec", { command: executable, params: ["list-available"] }, { timeoutMs: 30_000 });
+    return { supported: true, ...buildPackageCatalog(installed?.stdout ?? installed, available?.stdout ?? available, input) };
+  });
+
   register(server, "router_time_status", {
     description: "Get router local time, uptime, timezone-related system configuration, and time service status.",
     inputSchema: z.object({}),
@@ -236,6 +362,30 @@ export function createServer(client = clientFromEnvironment()) {
       client.call("luci-rpc", "getWirelessDevices"),
     ]);
     return passiveDiagnostics(interfaces, info, wifi);
+  });
+
+  register(server, "router_run_diagnostic", {
+    description: "Run the fixed, non-configuring Ping, Traceroute, or DNS command used by the LuCI diagnostics page.",
+    inputSchema: z.object({
+      operation: z.enum(["ping", "traceroute", "dns"]),
+      family: z.union([z.literal(4), z.literal(6)]).default(4),
+      target: z.string().min(1).max(253),
+    }),
+    annotations: { ...READ_ONLY_ANNOTATIONS, openWorldHint: true },
+  }, async (input) => {
+    const command = diagnosticCommand(input);
+    const executable = await findExecutable(client, command.candidates);
+    if (!executable) return { supported: false, reason: `${input.operation} is unavailable on this router` };
+    const result = await client.call("file", "exec", { command: executable, params: command.params }, { timeoutMs: 30_000 });
+    return {
+      supported: true,
+      operation: input.operation,
+      family: input.operation === "dns" ? null : input.family,
+      target: input.target,
+      exit_code: result.code ?? result.exitcode ?? 0,
+      stdout: tailLines(result.stdout, 500),
+      stderr: tailLines(result.stderr, 200),
+    };
   });
 
   register(server, "router_security_audit", {
@@ -271,17 +421,13 @@ export function createServer(client = clientFromEnvironment()) {
 }
 
 function register(server, name, config, handler) {
+  const { annotations, ...toolConfig } = config;
   server.registerTool(
     name,
-    { ...config, annotations: READ_ONLY_ANNOTATIONS },
+    { ...toolConfig, annotations: annotations ?? READ_ONLY_ANNOTATIONS },
     async (args) => {
       try {
-        const value = sanitizeForModel(await handler(args));
-        let text = JSON.stringify(value, null, 2);
-        if (Buffer.byteLength(text, "utf8") > 256 * 1024) {
-          text = `${text.slice(0, 256 * 1024)}\n[TRUNCATED]`;
-        }
-        return { content: [{ type: "text", text }] };
+        return buildToolResult(await handler(args));
       } catch (error) {
         return {
           isError: true,
@@ -290,6 +436,56 @@ function register(server, name, config, handler) {
       }
     },
   );
+}
+
+export function buildToolResult(rawValue, maxBytes = 256 * 1024) {
+  const value = sanitizeForModel(rawValue);
+  const text = JSON.stringify(value, null, 2);
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const bounded = {
+      error: "MCP result exceeds the response limit; use a narrower filter or smaller page",
+      max_bytes: maxBytes,
+      actual_bytes: Buffer.byteLength(text, "utf8"),
+    };
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(bounded, null, 2) }],
+      structuredContent: bounded,
+    };
+  }
+  return {
+    content: [{ type: "text", text }],
+    structuredContent: value && typeof value === "object" && !Array.isArray(value) ? value : { result: value },
+  };
+}
+
+async function findExecutable(client, candidates) {
+  for (const path of candidates) {
+    const result = await client.optionalCall("file", "stat", { path });
+    if (result.supported && result.value && result.value.type !== "directory") return path;
+  }
+  return null;
+}
+
+export function coverageForCapabilities(capabilities) {
+  const source = capabilities?.result ?? capabilities ?? {};
+  const objectNames = Object.keys(source);
+  const supports = (signature) => {
+    const normalized = signature.replace(/\(.+\)$/, "");
+    if (normalized.endsWith(".*")) return objectNames.some((name) => name === normalized.slice(0, -2) || name.startsWith(`${normalized.slice(0, -2)}.`));
+    const object = objectNames.sort((a, b) => b.length - a.length).find((name) => normalized === name || normalized.startsWith(`${name}.`));
+    if (!object) return false;
+    const method = normalized.slice(object.length + 1);
+    return !method || Object.hasOwn(source[object] ?? {}, method);
+  };
+  return LUCI_PAGE_COVERAGE.map((page) => {
+    const missing = page.interfaces.filter((signature) => !supports(signature));
+    return {
+      ...page,
+      status: missing.length === 0 ? "supported" : missing.length === page.interfaces.length ? "unsupported" : "partial",
+      missing,
+    };
+  });
 }
 
 function safeErrorMessage(error) {

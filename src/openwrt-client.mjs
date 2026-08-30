@@ -56,11 +56,11 @@ export class OpenWrtClient {
     return this.#jsonRpc("list", objectNames.length ? objectNames : undefined);
   }
 
-  async call(object, method, args = {}) {
+  async call(object, method, args = {}, options = {}) {
     await this.#ensureSession();
 
     try {
-      return await this.#callWithSession(object, method, args);
+      return await this.#callWithSession(object, method, args, options.timeoutMs);
     } catch (error) {
       if (!(error instanceof UbusError) || error.statusCode !== 6) throw error;
 
@@ -68,12 +68,26 @@ export class OpenWrtClient {
       this.#sessionId = null;
       this.#sessionExpiresAt = 0;
       await this.#ensureSession();
-      return this.#callWithSession(object, method, args);
+      return this.#callWithSession(object, method, args, options.timeoutMs);
     }
   }
 
-  async #callWithSession(object, method, args) {
-    const result = await this.#jsonRpc("call", [this.#sessionId, object, method, args]);
+  async optionalCall(object, method, args = {}, options = {}) {
+    try {
+      return { supported: true, value: await this.call(object, method, args, options) };
+    } catch (error) {
+      if (error instanceof UbusError && [3, 4, 8].includes(error.statusCode)) {
+        return {
+          supported: false,
+          reason: `ubus method ${object}.${method} is unavailable`,
+        };
+      }
+      throw error;
+    }
+  }
+
+  async #callWithSession(object, method, args, timeoutMs) {
+    const result = await this.#jsonRpc("call", [this.#sessionId, object, method, args], timeoutMs);
     return unwrapUbusResult(result, `${object}.${method}`);
   }
 
@@ -106,9 +120,9 @@ export class OpenWrtClient {
     this.#sessionExpiresAt = Date.now() + Math.max(30, lifetimeSeconds - 20) * 1000;
   }
 
-  async #jsonRpc(method, params) {
+  async #jsonRpc(method, params, timeoutMs = this.#timeoutMs) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const body = { jsonrpc: "2.0", id: this.#requestId++, method };
     if (params !== undefined) body.params = params;
 
@@ -151,7 +165,7 @@ export class OpenWrtClient {
       return envelope.result;
     } catch (error) {
       if (error?.name === "AbortError") {
-        throw new UbusError(`LuCI request timed out after ${this.#timeoutMs} ms`);
+        throw new UbusError(`LuCI request timed out after ${timeoutMs} ms`);
       }
       throw error;
     } finally {
@@ -174,11 +188,14 @@ function unwrapUbusResult(result, operation) {
 export function sanitizeForModel(value, depth = 0) {
   if (depth > 24) return "[MAX_DEPTH]";
   if (Array.isArray(value)) return value.map((item) => sanitizeForModel(item, depth + 1));
+  if (typeof value === "string") {
+    return value.replace(/\b[a-f0-9]{32}\b/gi, "[REDACTED_SESSION]");
+  }
   if (!value || typeof value !== "object") return value;
 
   const result = {};
   for (const [key, child] of Object.entries(value)) {
-    if (/password|passwd|secret|token|credential|cookie|private[_-]?key|^key$/i.test(key)) {
+    if (/password|passwd|secret|token|credential|cookie|private[_-]?key|(^|[_-])psk($|[_-])|community|auth(?:entication)?[_-]?(?:key|data|material)|^key$/i.test(key)) {
       result[key] = "[REDACTED]";
     } else {
       result[key] = sanitizeForModel(child, depth + 1);

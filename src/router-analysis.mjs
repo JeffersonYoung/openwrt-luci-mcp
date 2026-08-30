@@ -34,6 +34,20 @@ export function tailLines(value, limit) {
   return lines.slice(-limit);
 }
 
+export function paginate(items, offset = 0, limit = 100) {
+  const safeItems = Array.isArray(items) ? items : [];
+  const start = Math.max(0, offset);
+  const size = Math.max(1, limit);
+  return {
+    items: safeItems.slice(start, start + size),
+    offset: start,
+    limit: size,
+    total: safeItems.length,
+    has_more: start + size < safeItems.length,
+    next_offset: start + size < safeItems.length ? start + size : null,
+  };
+}
+
 export function uciSections(payload, type) {
   return Object.values(payload?.values ?? {}).filter((section) => !type || section?.[".type"] === type);
 }
@@ -67,6 +81,219 @@ export function summarizeNftables(value) {
     tables,
     chains: chains.map(({ family, table, name, hook, policy, type, prio }) => ({ family, table, name, hook, policy, type, prio })),
   };
+}
+
+export function filterNftables(value, { family, table, chain, offset = 0, limit = 100 } = {}) {
+  let parsed = value;
+  if (typeof value === "string") {
+    try { parsed = JSON.parse(value); }
+    catch { return { supported: false, reason: "nft returned invalid JSON" }; }
+  }
+
+  const entries = (parsed?.nftables ?? []).filter((entry) => entry.rule || entry.set || entry.map || entry.flowtable);
+  const filtered = entries.filter((entry) => {
+    const spec = entry.rule ?? entry.set ?? entry.map ?? entry.flowtable;
+    return (!family || spec?.family === family)
+      && (!table || spec?.table === table)
+      && (!chain || spec?.chain === chain);
+  }).map((entry) => {
+    const type = entry.rule ? "rule" : entry.set ? "set" : entry.map ? "map" : "flowtable";
+    const spec = entry[type];
+    return {
+      type,
+      family: spec?.family,
+      table: spec?.table,
+      chain: spec?.chain,
+      name: spec?.name,
+      handle: spec?.handle,
+      comment: spec?.comment,
+      expression: spec?.expr,
+      elements: spec?.elem,
+    };
+  });
+
+  return { supported: true, ...paginate(filtered, offset, limit) };
+}
+
+function normalizePackageEntry(entry) {
+  const normalized = {};
+  for (const [key, value] of Object.entries(entry ?? {})) {
+    normalized[key.toLowerCase().replaceAll("-", "_")] = value;
+  }
+  if (!normalized.name && normalized.package) normalized.name = normalized.package;
+  return normalized;
+}
+
+export function parsePackageList(value) {
+  const text = String(value?.stdout ?? value ?? "").trim();
+  if (!text) return [];
+
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed.map(normalizePackageEntry).filter((item) => item.name);
+  } catch {
+    // OPKG uses RFC822-like paragraphs rather than JSON.
+  }
+
+  return text.split(/\r?\n\s*\r?\n/).map((paragraph) => {
+    const entry = {};
+    let lastKey;
+    for (const line of paragraph.split(/\r?\n/)) {
+      const match = line.match(/^([\w-]+)\s*:\s*(.*)$/);
+      if (match) {
+        lastKey = match[1].toLowerCase().replaceAll("-", "_");
+        entry[lastKey] = match[2].trim();
+      } else if (/^\s+/.test(line) && lastKey) {
+        entry[lastKey] = `${entry[lastKey]}\n${line.trim()}`;
+      }
+    }
+    if (!entry.name && entry.package) entry.name = entry.package;
+    return entry;
+  }).filter((item) => item.name);
+}
+
+export function buildPackageCatalog(installedValue, availableValue, { scope = "installed", query, offset = 0, limit = 100 } = {}) {
+  const installed = parsePackageList(installedValue);
+  const available = parsePackageList(availableValue);
+  const installedByName = new Map(installed.map((item) => [item.name, item]));
+  const availableByName = new Map(available.map((item) => [item.name, item]));
+  const names = scope === "installed"
+    ? [...installedByName.keys()]
+    : scope === "available"
+      ? [...availableByName.keys()]
+      : [...new Set([...installedByName.keys(), ...availableByName.keys()])];
+  const needle = query?.toLowerCase();
+  const entries = names.filter((name) => !needle || name.toLowerCase().includes(needle)).sort().map((name) => ({
+    name,
+    installed: installedByName.get(name) ?? null,
+    available: availableByName.get(name) ?? null,
+  }));
+  return { scope, ...paginate(entries, offset, limit) };
+}
+
+export function buildInterfaceDetails(dump, interfaceName, networkDevices = {}, odhcpStats = {}) {
+  const logical = (dump?.interface ?? []).find((item) => item.interface === interfaceName);
+  if (!logical) return { supported: false, reason: `interface ${interfaceName} was not found` };
+  const deviceName = logical.l3_device ?? logical.device;
+  const device = deviceName ? (networkDevices?.[deviceName] ?? networkDevices?.devices?.[deviceName] ?? null) : null;
+  return {
+    supported: true,
+    interface: interfaceName,
+    protocol: logical.proto,
+    up: logical.up,
+    pending: logical.pending,
+    available: logical.available,
+    uptime: logical.uptime,
+    device: deviceName,
+    addresses: { ipv4: logical["ipv4-address"] ?? [], ipv6: logical["ipv6-address"] ?? [] },
+    delegated_prefixes: logical["ipv6-prefix"] ?? logical["ipv6-prefix-assignment"] ?? [],
+    routes: logical.route ?? [],
+    dns_servers: logical["dns-server"] ?? [],
+    dns_search: logical["dns-search"] ?? [],
+    data: logical.data ?? {},
+    errors: logical.errors ?? [],
+    device_status: device,
+    dhcpv6: odhcpStats?.[deviceName] ?? odhcpStats?.[interfaceName] ?? null,
+  };
+}
+
+function cleanPortName(value) {
+  return typeof value === "string" ? value.replace(/:[ut*]+$/, "") : null;
+}
+
+export function buildPortStatus({ builtinPorts = [], board = {}, networkConfig = {}, firewallConfig = {}, deviceStates = {} } = {}) {
+  const networkSections = Object.values(networkConfig?.values ?? networkConfig ?? {});
+  const firewallSections = Object.values(firewallConfig?.values ?? firewallConfig ?? {});
+  const bridges = new Map();
+  const aliases = new Map();
+
+  for (const section of networkSections) {
+    if (section?.[".type"] !== "device") continue;
+    if (section.type === "bridge" && section.name) bridges.set(section.name, [].concat(section.ports ?? []).map(cleanPortName).filter(Boolean));
+    if (["8021q", "8021ad"].includes(section.type) && section.name && section.ifname) aliases.set(section.name, section.ifname);
+  }
+  for (const section of networkSections) {
+    if (section?.[".type"] !== "bridge-vlan" || !section.device) continue;
+    const ports = [].concat(section.ports ?? []).map(cleanPortName).filter(Boolean);
+    if (ports.length) bridges.set(`${section.device}.${section.vlan}`, ports);
+  }
+
+  const resolvePorts = (name, seen = new Set()) => {
+    if (!name || seen.has(name)) return [];
+    seen.add(name);
+    if (bridges.has(name)) return [...new Set(bridges.get(name).flatMap((item) => resolvePorts(item, seen)))];
+    if (aliases.has(name)) return resolvePorts(aliases.get(name), seen);
+    const tagged = name.match(/^(.+)\.(\d{1,4})$/);
+    if (tagged && bridges.has(name)) return [...new Set(bridges.get(name).flatMap((item) => resolvePorts(item, seen)))];
+    return [name];
+  };
+
+  const networkByPort = new Map();
+  for (const section of networkSections.filter((item) => item?.[".type"] === "interface")) {
+    for (const port of resolvePorts(section.device ?? section.ifname)) {
+      if (!networkByPort.has(port)) networkByPort.set(port, []);
+      networkByPort.get(port).push(section[".name"] ?? section.name);
+    }
+  }
+  const zonesByNetwork = new Map();
+  for (const zone of firewallSections.filter((item) => item?.[".type"] === "zone")) {
+    for (const network of [].concat(zone.network ?? [])) zonesByNetwork.set(network, zone.name);
+  }
+
+  let ports = Array.isArray(builtinPorts) ? builtinPorts.filter((item) => item?.device) : [];
+  if (!ports.length) {
+    ports = ["lan", "wan"].flatMap((role) => {
+      const spec = board?.network?.[role];
+      if (!spec) return [];
+      return [].concat(spec.ports ?? spec.device ?? []).map((device) => ({ role, device }));
+    });
+  }
+
+  return ports.map((metadata) => {
+    const status = deviceStates?.[metadata.device] ?? {};
+    const networks = networkByPort.get(metadata.device) ?? [];
+    return {
+      device: metadata.device,
+      role: metadata.role,
+      label: metadata.label,
+      carrier: status.carrier,
+      speed_mbps: status.speed,
+      duplex: status.duplex,
+      mtu: status.mtu,
+      mac: status.macaddr,
+      statistics: status.statistics ?? status.stats ?? {},
+      pse: status.pse ?? null,
+      networks,
+      zones: [...new Set(networks.map((name) => zonesByNetwork.get(name)).filter(Boolean))],
+    };
+  });
+}
+
+export function buildWifiDetails(overview, interfaces) {
+  return {
+    overview,
+    interfaces: interfaces.map(({ device, info, frequencies, associations }) => ({
+      device,
+      supported: info?.supported !== false,
+      info: info?.value ?? info,
+      frequencies: frequencies?.supported === false ? frequencies : (frequencies?.value?.results ?? frequencies?.value ?? frequencies?.results ?? frequencies ?? []),
+      associations: associations?.supported === false ? associations : (associations?.value?.results ?? associations?.value ?? associations?.results ?? associations ?? []),
+    })),
+  };
+}
+
+export function diagnosticCommand({ operation, family = 4, target }) {
+  if (typeof target !== "string" || target.length < 1 || target.length > 253
+      || target.startsWith("-") || !/^[A-Za-z0-9._:%-]+$/.test(target)) {
+    throw new Error("target must be a hostname or IP address without whitespace, options, or shell metacharacters");
+  }
+  if (!["ping", "traceroute", "dns"].includes(operation)) throw new Error("unsupported diagnostic operation");
+  if (operation !== "dns" && ![4, 6].includes(family)) throw new Error("family must be 4 or 6");
+  if (operation === "dns") return { candidates: ["/usr/bin/nslookup"], params: [target] };
+  if (operation === "ping" && family === 4) return { candidates: ["/bin/ping", "/usr/bin/ping"], params: ["-4", "-c", "5", "-W", "1", target] };
+  if (operation === "ping") return { candidates: ["/bin/ping6", "/usr/bin/ping6"], params: ["-6", "-c", "5", target] };
+  if (family === 4) return { candidates: ["/bin/traceroute", "/usr/bin/traceroute"], params: ["-4", "-q", "1", "-w", "1", "-n", "-m", "20", target] };
+  return { candidates: ["/bin/traceroute6", "/usr/bin/traceroute6"], params: ["-q", "1", "-w", "2", "-n", target] };
 }
 
 export function filterPackages(payload, query, limit) {
