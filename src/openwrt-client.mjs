@@ -189,7 +189,10 @@ export function sanitizeForModel(value, depth = 0) {
   if (depth > 24) return "[MAX_DEPTH]";
   if (Array.isArray(value)) return value.map((item) => sanitizeForModel(item, depth + 1));
   if (typeof value === "string") {
-    return value.replace(/\b[a-f0-9]{32}\b/gi, "[REDACTED_SESSION]");
+    return value
+      .replace(/\b[a-f0-9]{32}\b/gi, "[REDACTED_SESSION]")
+      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+/._~-]+={0,2}/gi, "$1 [REDACTED]")
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, "$1[REDACTED]@");
   }
   if (!value || typeof value !== "object") return value;
 
@@ -203,3 +206,4 @@ export function sanitizeForModel(value, depth = 0) {
   }
   return result;
 }
+

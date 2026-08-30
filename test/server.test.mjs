@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildToolResult, coverageForCapabilities, LUCI_PAGE_COVERAGE } from "../src/server.mjs";
+import { buildToolResult, coverageForCapabilities, LUCI_PAGE_COVERAGE, requireUciPayload, SERVER_VERSION } from "../src/server.mjs";
 
 test("returns backward-compatible text and MCP structured content", () => {
   const result = buildToolResult({ supported: true, items: [{ name: "example" }] });
@@ -28,3 +28,13 @@ test("oversized results return valid bounded JSON instead of truncation", () => 
   assert.doesNotThrow(() => JSON.parse(result.content[0].text));
   assert.match(result.structuredContent.error, /exceeds/);
 });
+
+test("publishes the v0.4 page matrix and rejects malformed UCI data", () => {
+  assert.equal(SERVER_VERSION, "0.4.0");
+  for (const page of ["Network / Routing", "Network / DHCP", "Network / DNS", "Network / Firewall Configuration", "Network / Switch/VLAN", "System / System"]) {
+    assert.ok(LUCI_PAGE_COVERAGE.some((item) => item.page === page), page);
+  }
+  assert.deepEqual(requireUciPayload({ values: {} }, "network"), { values: {} });
+  assert.throws(() => requireUciPayload({ result: [] }, "network"), /malformed data/);
+});
+

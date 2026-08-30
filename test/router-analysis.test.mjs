@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  analyzeNetworkConsistency,
+  buildDhcpConfig,
+  buildDnsConfig,
+  buildFirewallConfig,
   buildInterfaceDetails,
   buildPackageCatalog,
   buildPortStatus,
   buildWifiDetails,
+  buildRoutingConfig,
+  buildSystemSettings,
+  buildVlanConfig,
   buildClientSummary,
   diagnosticCommand,
   extractRoutes,
@@ -149,3 +156,104 @@ test("builds only fixed LuCI diagnostic commands and rejects option injection", 
   }
   assert.throws(() => diagnosticCommand({ operation: "ping", family: 5, target: "router.example.invalid" }), /family/);
 });
+
+test("normalizes configured routes and policy rules with routing table context", () => {
+  const network = { values: {
+    route1: { ".type": "route", ".anonymous": true, interface: "wan", target: "example-target", gateway: "example-gateway", table: "100", metric: "5", type: "blackhole" },
+    rule6: { ".type": "rule6", src: "example-v6-prefix", lookup: "100" },
+  } };
+  const result = buildRoutingConfig(network, { interface: [{ interface: "wan", up: true, l3_device: "wan-device" }] }, "100 custom\n", { table: "100", offset: 0, limit: 10 });
+  assert.deepEqual(result.tables, [{ id: 100, name: "custom" }]);
+  assert.equal(result.total, 2);
+  assert.equal(result.items[0].route_type, "blackhole");
+  assert.equal(result.items[0].device, "wan-device");
+  assert.equal(result.items[1].family, 6);
+});
+
+test("builds DHCP pools and static leases without duplicating runtime leases", () => {
+  const dhcp = { values: {
+    dns: { ".type": "dnsmasq", domainneeded: "1" },
+    odhcp: { ".type": "odhcpd", maindhcp: "0" },
+    lan: { ".type": "dhcp", interface: "lan", start: "100", limit: "50" },
+    host1: { ".type": "host", name: "client", mac: ["AA:BB:CC:DD:EE:FF"], ip: "example-address" },
+  } };
+  const result = buildDhcpConfig(dhcp, { "AA:BB:CC:DD:EE:FF": { name: "hinted" } }, {}, { interface: [{ interface: "lan", up: true, device: "br-lan" }] }, { interface: "lan", offset: 0, limit: 10 });
+  assert.equal(result.services.dnsmasq.length, 1);
+  assert.equal(result.total, 2);
+  assert.equal(result.items[0].runtime.device, "br-lan");
+  assert.equal(result.items[1].host_hint.name, "hinted");
+});
+
+test("normalizes and searches dnsmasq upstreams, overrides, and record sections", () => {
+  const result = buildDnsConfig({ values: {
+    dns: { ".type": "dnsmasq", server: ["example-upstream"], address: ["/example.test/example-address"] },
+    cname: { ".type": "cname", cname: "alias.example.test", target: "host.example.test" },
+  } }, { query: "alias", offset: 0, limit: 5 });
+  assert.equal(result.instances[0].upstream_servers[0], "example-upstream");
+  assert.equal(result.total, 1);
+  assert.equal(result.items[0].kind, "cname");
+});
+
+test("resolves firewall zones to configured networks and devices", () => {
+  const firewall = { values: {
+    defaults: { ".type": "defaults", input: "REJECT" },
+    lan: { ".type": "zone", name: "lan", network: ["lan"] },
+    forwarding: { ".type": "forwarding", src: "lan", dest: "wan" },
+    ipset: { ".type": "ipset", name: "blocked" },
+  } };
+  const network = { values: { lan: { ".type": "interface", device: "br-lan" } } };
+  const result = buildFirewallConfig(firewall, network, { zone: "lan", offset: 0, limit: 10 });
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.items.find((item) => item.uci_type === "zone").devices, ["br-lan"]);
+});
+
+test("normalizes DSA and legacy VLAN backends with pagination", () => {
+  const result = buildVlanConfig({ values: {
+    bridge: { ".type": "device", type: "bridge", name: "br-lan", vlan_filtering: "1", ports: ["lan1", "lan2"] },
+    vlan10: { ".type": "bridge-vlan", device: "br-lan", vlan: "10", ports: ["lan1:u*", "lan2:t"] },
+    lan10: { ".type": "interface", device: "br-lan.10" },
+    switch: { ".type": "switch", name: "switch0" },
+    legacy: { ".type": "switch_vlan", device: "switch0", vlan: "20", ports: "0t 1" },
+  } }, { lan1: { carrier: true } }, { offset: 0, limit: 10 });
+  assert.deepEqual(result.backends, { dsa: true, swconfig: true });
+  assert.equal(result.total, 2);
+  assert.equal(result.items[0].ports[0].pvid, true);
+  assert.deepEqual(result.items[0].networks, ["lan10"]);
+  assert.equal(buildVlanConfig({ values: {} }).supported, false);
+});
+
+test("normalizes low-risk system settings", () => {
+  const result = buildSystemSettings({ values: {
+    main: { ".type": "system", hostname: "router", timezone: "UTC", log_size: "64", log_ip: "log.example.invalid" },
+    ntp: { ".type": "timeserver", server: ["ntp.example.invalid"] },
+  } }, { UTC: "UTC0" }, { sysntpd: { instances: {} } });
+  assert.equal(result.hostname, "router");
+  assert.equal(result.log.size_kib, 64);
+  assert.deepEqual(result.ntp[0].servers, ["ntp.example.invalid"]);
+});
+
+test("finds invalid network, firewall, VLAN, and overlapping DHCP relationships", () => {
+  const network = { values: {
+    lan: { ".type": "interface", device: "br-lan", ipaddr: "198.51.100.1", netmask: "255.255.255.0" },
+    guest: { ".type": "interface", device: "missing0", ipaddr: "203.0.113.1", netmask: "255.255.255.0" },
+    bridge: { ".type": "device", type: "bridge", name: "br-lan", ports: ["lan1"] },
+    vlan: { ".type": "bridge-vlan", device: "br-lan", vlan: "10", ports: ["lan2:t"] },
+    route: { ".type": "route", interface: "missing", target: "example-target" },
+    inactive: { ".type": "route", interface: "lan", target: "198.51.100.0" },
+  } };
+  const dhcp = { values: {
+    pool1: { ".type": "dhcp", interface: "lan", start: "10", limit: "20" },
+    pool2: { ".type": "dhcp", interface: "lan", start: "15", limit: "20" },
+  } };
+  const firewall = { values: {
+    empty: { ".type": "zone", name: "empty" },
+    bad: { ".type": "zone", name: "bad", network: ["missing"] },
+    forward: { ".type": "forwarding", src: "bad", dest: "unknown" },
+  } };
+  const result = analyzeNetworkConsistency(network, dhcp, firewall, { interface: [{ interface: "lan", up: true, device: "br-lan" }] }, { "br-lan": {} });
+  const codes = result.findings.map((item) => item.code);
+  for (const code of ["missing_device", "unknown_route_interface", "configured_route_inactive", "empty_firewall_zone", "unknown_zone_network", "unknown_forwarding_zone", "invalid_vlan_port", "overlapping_dhcp_pools"]) {
+    assert.ok(codes.includes(code), code);
+  }
+});
+

@@ -3,9 +3,16 @@ import * as z from "zod/v4";
 
 import { OpenWrtClient, sanitizeForModel } from "./openwrt-client.mjs";
 import {
+  analyzeNetworkConsistency,
+  buildDhcpConfig,
+  buildDnsConfig,
+  buildFirewallConfig,
   buildInterfaceDetails,
   buildPackageCatalog,
   buildPortStatus,
+  buildRoutingConfig,
+  buildSystemSettings,
+  buildVlanConfig,
   buildClientSummary,
   buildWifiDetails,
   diagnosticCommand,
@@ -44,6 +51,8 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
   openWorldHint: false,
 });
 
+export const SERVER_VERSION = "0.4.0";
+
 export const LUCI_PAGE_COVERAGE = Object.freeze([
   { page: "Status / Overview", tools: ["router_system_info", "router_interfaces", "router_port_status", "router_dhcp_leases", "router_wifi_details"], interfaces: ["system.*", "luci-rpc.*", "network.*", "iwinfo.*"], status: "supported" },
   { page: "Status / Realtime Graphs", tools: ["router_realtime_stats"], interfaces: ["luci.getRealtimeStats"], status: "supported" },
@@ -52,8 +61,14 @@ export const LUCI_PAGE_COVERAGE = Object.freeze([
   { page: "Status / Processes", tools: ["router_processes"], interfaces: ["luci.getProcessList"], status: "supported" },
   { page: "Status / Firewall", tools: ["router_firewall_status", "router_nftables_rules"], interfaces: ["uci.get(firewall)", "file.exec(/usr/sbin/nft)"], status: "supported" },
   { page: "Network / Interfaces", tools: ["router_interfaces", "router_interface_details"], interfaces: ["network.interface.dump", "network.device.status", "luci.getOdhcp6cStats"], status: "supported" },
+  { page: "Network / Switch/VLAN", tools: ["router_vlan_config", "router_port_status"], interfaces: ["uci.get(network)", "luci-rpc.getNetworkDevices"], status: "supported" },
   { page: "Network / Wireless", tools: ["router_wifi_overview", "router_wifi_details", "router_wifi_clients", "router_wifi_scan"], interfaces: ["luci-rpc.getWirelessDevices", "iwinfo.*"], status: "supported" },
+  { page: "Network / Routing", tools: ["router_routing_config", "router_routes"], interfaces: ["uci.get(network)", "network.interface.dump", "file.read(/etc/iproute2/rt_tables)"], status: "supported" },
+  { page: "Network / DHCP", tools: ["router_dhcp_config", "router_dhcp_leases"], interfaces: ["uci.get(dhcp)", "luci-rpc.getHostHints", "luci-rpc.getDUIDHints"], status: "supported" },
+  { page: "Network / DNS", tools: ["router_dns_config"], interfaces: ["uci.get(dhcp)"], status: "supported" },
   { page: "Network / Diagnostics", tools: ["router_network_diagnostics", "router_run_diagnostic"], interfaces: ["file.exec(ping,traceroute,nslookup)"], status: "supported" },
+  { page: "Network / Firewall Configuration", tools: ["router_firewall_config", "router_firewall_status"], interfaces: ["uci.get(firewall)", "uci.get(network)"], status: "supported" },
+  { page: "System / System", tools: ["router_system_settings", "router_time_status"], interfaces: ["uci.get(system)", "luci.getTimezones", "service.list"], status: "supported" },
   { page: "System / Software", tools: ["router_packages", "router_package_catalog"], interfaces: ["rpc-sys.packagelist", "file.exec(package-manager-call)"], status: "supported" },
   { page: "System / Mount Points", tools: ["router_storage"], interfaces: ["luci.getMountPoints"], status: "supported" },
 ]);
@@ -70,7 +85,7 @@ export function clientFromEnvironment(env = process.env) {
 
 export function createServer(client = clientFromEnvironment()) {
   const server = new McpServer(
-    { name: "openwrt-luci-readonly", version: "0.3.0" },
+    { name: "openwrt-luci-readonly", version: SERVER_VERSION },
     {
       instructions:
         "Read-only OpenWrt status and diagnostic tools over LuCI HTTP /ubus/. No arbitrary ubus, shell, reboot, UCI mutation, or credential tools are exposed.",
@@ -106,6 +121,23 @@ export function createServer(client = clientFromEnvironment()) {
     description: "Get the current status of all logical network interfaces.",
     inputSchema: z.object({}),
   }, async () => client.call("network.interface", "dump"));
+
+  register(server, "router_routing_config", {
+    description: "Get the configured LuCI IPv4/IPv6 routes and policy rules with logical-interface and routing-table context.",
+    inputSchema: z.object({
+      family: z.union([z.literal(4), z.literal(6)]).optional(),
+      table: z.string().regex(/^[A-Za-z0-9_.:-]{1,32}$/).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => {
+    const [networkConfig, interfaces, rtTables] = await Promise.all([
+      client.call("uci", "get", { config: "network" }),
+      client.call("network.interface", "dump"),
+      client.optionalCall("file", "read", { path: "/etc/iproute2/rt_tables" }),
+    ]);
+    return buildRoutingConfig(requireUciPayload(networkConfig, "network"), interfaces, rtTables.supported ? rtTables.value : "", filters);
+  });
 
   register(server, "router_interface_details", {
     description: "Get the read-only LuCI interface status view for one logical interface.",
@@ -148,6 +180,24 @@ export function createServer(client = clientFromEnvironment()) {
     return buildPortStatus({ builtinPorts: portMetadata, board: parsedBoard, networkConfig, firewallConfig, deviceStates: states });
   });
 
+  register(server, "router_vlan_config", {
+    description: "Get the read-only LuCI DSA bridge-VLAN or legacy swconfig view with port and network relationships.",
+    inputSchema: z.object({
+      device: z.string().regex(DEVICE_NAME).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => {
+    const [networkConfig, devices] = await Promise.all([
+      client.call("uci", "get", { config: "network" }),
+      client.optionalCall("luci-rpc", "getNetworkDevices"),
+    ]);
+    const states = devices.supported
+      ? (devices.value?.devices ?? devices.value?.result ?? devices.value ?? {})
+      : {};
+    return buildVlanConfig(requireUciPayload(networkConfig, "network"), states, filters);
+  });
+
   register(server, "router_network_device", {
     description: "Get status and counters for one network device such as eth0 or br-lan.",
     inputSchema: z.object({
@@ -159,6 +209,38 @@ export function createServer(client = clientFromEnvironment()) {
     description: "Get current DHCPv4 and DHCPv6 leases.",
     inputSchema: z.object({}),
   }, async () => client.call("luci-rpc", "getDHCPLeases"));
+
+  register(server, "router_dhcp_config", {
+    description: "Get LuCI DHCP pools, static leases, dnsmasq/odhcpd instances, host hints, and interface context without changing leases.",
+    inputSchema: z.object({
+      interface: z.string().regex(DEVICE_NAME).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => {
+    const [dhcpConfig, hints, duids, interfaces] = await Promise.all([
+      client.call("uci", "get", { config: "dhcp" }),
+      client.optionalCall("luci-rpc", "getHostHints"),
+      client.optionalCall("luci-rpc", "getDUIDHints"),
+      client.call("network.interface", "dump"),
+    ]);
+    return buildDhcpConfig(
+      requireUciPayload(dhcpConfig, "dhcp"),
+      hints.supported ? hints.value : {},
+      duids.supported ? duids.value : {},
+      interfaces,
+      filters,
+    );
+  });
+
+  register(server, "router_dns_config", {
+    description: "Get the LuCI DNS configuration including dnsmasq policy, upstream servers, overrides, and DNS record sections.",
+    inputSchema: z.object({
+      query: z.string().max(120).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => buildDnsConfig(requireUciPayload(await client.call("uci", "get", { config: "dhcp" }), "dhcp"), filters));
 
   register(server, "router_known_hosts", {
     description: "Get LuCI host hints that correlate hostnames, IP addresses, and MAC addresses.",
@@ -265,6 +347,26 @@ export function createServer(client = clientFromEnvironment()) {
     return { configured: summarizeFirewall(configured), runtime: summarizeNftables(runtime.stdout) };
   });
 
+  register(server, "router_firewall_config", {
+    description: "Get the semantic LuCI firewall configuration with defaults, zones, forwardings, rules, redirects, NAT, ipsets, and includes.",
+    inputSchema: z.object({
+      kind: z.enum(["defaults", "zone", "forwarding", "rule", "redirect", "nat", "ipset", "include"]).optional(),
+      zone: z.string().regex(DEVICE_NAME).optional(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+  }, async (filters) => {
+    const [firewallConfig, networkConfig] = await Promise.all([
+      client.call("uci", "get", { config: "firewall" }),
+      client.call("uci", "get", { config: "network" }),
+    ]);
+    return buildFirewallConfig(
+      requireUciPayload(firewallConfig, "firewall"),
+      requireUciPayload(networkConfig, "network"),
+      filters,
+    );
+  });
+
   register(server, "router_nftables_rules", {
     description: "Get a filtered, paginated read-only view of the active nftables rules, sets, maps, and counters.",
     inputSchema: z.object({
@@ -352,6 +454,22 @@ export function createServer(client = clientFromEnvironment()) {
     return { localtime, uptime: info.uptime, system: systemConfig, time_service: services };
   });
 
+  register(server, "router_system_settings", {
+    description: "Get the read-only LuCI System settings for hostname, timezone, NTP, logging, and time-service state.",
+    inputSchema: z.object({}),
+  }, async () => {
+    const [systemConfig, timezones, timeService] = await Promise.all([
+      client.call("uci", "get", { config: "system" }),
+      client.optionalCall("luci", "getTimezones"),
+      client.optionalCall("service", "list", { name: "sysntpd" }),
+    ]);
+    return buildSystemSettings(
+      requireUciPayload(systemConfig, "system"),
+      timezones.supported ? timezones.value : { supported: false, reason: timezones.reason },
+      timeService.supported ? timeService.value : { supported: false, reason: timeService.reason },
+    );
+  });
+
   register(server, "router_network_diagnostics", {
     description: "Perform passive diagnostics of WAN state, addressing, DNS, default routes, uptime, and Wi-Fi without sending probes.",
     inputSchema: z.object({}),
@@ -362,6 +480,29 @@ export function createServer(client = clientFromEnvironment()) {
       client.call("luci-rpc", "getWirelessDevices"),
     ]);
     return passiveDiagnostics(interfaces, info, wifi);
+  });
+
+  register(server, "router_network_consistency", {
+    description: "Compare read-only network, DHCP, firewall, interface, and device state for configuration consistency findings.",
+    inputSchema: z.object({}),
+  }, async () => {
+    const [networkConfig, dhcpConfig, firewallConfig, interfaces, devices] = await Promise.all([
+      client.call("uci", "get", { config: "network" }),
+      client.call("uci", "get", { config: "dhcp" }),
+      client.call("uci", "get", { config: "firewall" }),
+      client.call("network.interface", "dump"),
+      client.optionalCall("luci-rpc", "getNetworkDevices"),
+    ]);
+    const states = devices.supported
+      ? (devices.value?.devices ?? devices.value?.result ?? devices.value ?? {})
+      : {};
+    return analyzeNetworkConsistency(
+      requireUciPayload(networkConfig, "network"),
+      requireUciPayload(dhcpConfig, "dhcp"),
+      requireUciPayload(firewallConfig, "firewall"),
+      interfaces,
+      states,
+    );
   });
 
   register(server, "router_run_diagnostic", {
@@ -488,6 +629,14 @@ export function coverageForCapabilities(capabilities) {
   });
 }
 
+export function requireUciPayload(payload, config) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)
+      || !payload.values || typeof payload.values !== "object" || Array.isArray(payload.values)) {
+    throw new Error(`uci.get(${config}) returned malformed data`);
+  }
+  return payload;
+}
+
 function safeErrorMessage(error) {
   const message = error instanceof Error ? error.message : String(error);
   return message.replace(/[a-f0-9]{32}/gi, "[REDACTED_SESSION]");
@@ -497,3 +646,4 @@ function parseBoundedInteger(value, fallback, min, max) {
   const number = Number(value ?? fallback);
   return Number.isInteger(number) && number >= min && number <= max ? number : fallback;
 }
+

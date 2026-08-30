@@ -1,6 +1,6 @@
 {
   "name": "openwrt-luci-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Read-only MCP representation of the OpenWrt LuCI web interface over HTTP /ubus/",
@@ -18,3 +18,4 @@
     "zod": "4.5.4"
   }
 }
+

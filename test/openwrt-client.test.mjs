@@ -53,8 +53,8 @@ test("logs in once and calls a read-only ubus method", async (t) => {
 
 test("redacts likely secrets before returning data to the model", () => {
   assert.deepEqual(
-    sanitizeForModel({ password: "p", psk: "wifi", community: "snmp", note: `session ${"b".repeat(32)}`, nested: { token: "t", public_key: "safe" } }),
-    { password: "[REDACTED]", psk: "[REDACTED]", community: "[REDACTED]", note: "session [REDACTED_SESSION]", nested: { token: "[REDACTED]", public_key: "safe" } },
+    sanitizeForModel({ password: "p", psk: "wifi", community: "snmp", note: `session ${"b".repeat(32)}`, authorization: "Bearer example-token", endpoint: "https://user:pass@example.invalid/path", nested: { token: "t", public_key: "safe" } }),
+    { password: "[REDACTED]", psk: "[REDACTED]", community: "[REDACTED]", note: "session [REDACTED_SESSION]", authorization: "Bearer [REDACTED]", endpoint: "https://[REDACTED]@example.invalid/path", nested: { token: "[REDACTED]", public_key: "safe" } },
   );
 });
 
@@ -86,3 +86,4 @@ test("optional calls downgrade only unavailable methods", async (t) => {
   });
   await assert.rejects(() => client.optionalCall("denied", "status"), /status 6/);
 });
+
