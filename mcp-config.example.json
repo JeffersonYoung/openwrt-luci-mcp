@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "openwrt": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "C:\\absolute\\path\\to\\openwrt-luci-mcp-demo\\src\\index.mjs"
+      ],
+      "env": {
+        "OPENWRT_URL": "http://router.example.invalid",
+        "OPENWRT_USERNAME": "root",
+        "OPENWRT_PASSWORD": "replace-with-your-luci-password",
+        "OPENWRT_ALLOW_INSECURE_HTTP": "1"
+      }
+    }
+  }
+}
